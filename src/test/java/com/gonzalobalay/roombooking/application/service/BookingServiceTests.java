@@ -1,7 +1,9 @@
 package com.gonzalobalay.roombooking.application.service;
 
+import com.gonzalobalay.roombooking.application.event.BookingCreated;
 import com.gonzalobalay.roombooking.application.port.BookingRepository;
 import com.gonzalobalay.roombooking.application.port.BookingSummary;
+import com.gonzalobalay.roombooking.application.port.EventPublisher;
 import com.gonzalobalay.roombooking.application.port.RoomRepository;
 import com.gonzalobalay.roombooking.domain.Booking;
 import com.gonzalobalay.roombooking.domain.Room;
@@ -10,10 +12,12 @@ import com.gonzalobalay.roombooking.domain.exception.BookingOverlapException;
 import com.gonzalobalay.roombooking.domain.exception.RoomNotFoundException;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
+import org.mockito.ArgumentCaptor;
 import org.mockito.InjectMocks;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 
+import java.time.Clock;
 import java.time.Instant;
 import java.util.Optional;
 import java.util.UUID;
@@ -35,11 +39,17 @@ class BookingServiceTests {
     BookingRepository bookingRepository;
     @Mock
     RoomRepository roomRepository;
+    @Mock
+    EventPublisher eventPublisher;
+    @Mock
+    Clock clock;
     @InjectMocks
     BookingService bookingService;
 
     @Test
     void createsBookingWhenSlotIsFree() {
+        Instant now = Instant.parse("2027-02-01T09:00:00Z");
+        when(clock.instant()).thenReturn(now);
         when(roomRepository.findByIdForUpdate(ROOM_ID)).thenReturn(Optional.of(ROOM));
         when(bookingRepository.existsOverlapping(ROOM_ID, TEN, ELEVEN)).thenReturn(false);
         when(bookingRepository.save(any(Booking.class))).thenAnswer(invocation -> invocation.getArgument(0));
@@ -48,6 +58,15 @@ class BookingServiceTests {
 
         assertThat(summary.roomName()).isEqualTo("Room A");
         assertThat(summary.userName()).isEqualTo("alice@test");
+
+        ArgumentCaptor<BookingCreated> event = ArgumentCaptor.forClass(BookingCreated.class);
+        verify(eventPublisher).publish(event.capture());
+        assertThat(event.getValue().bookingId()).isEqualTo(summary.id());
+        assertThat(event.getValue().roomId()).isEqualTo(ROOM_ID);
+        assertThat(event.getValue().startsAt()).isEqualTo(TEN);
+        assertThat(event.getValue().endsAt()).isEqualTo(ELEVEN);
+        assertThat(event.getValue().occurredAt()).isEqualTo(now);
+        assertThat(event.getValue().eventType()).isEqualTo("BookingCreated");
     }
 
     @Test
@@ -58,6 +77,7 @@ class BookingServiceTests {
         assertThatThrownBy(() -> bookingService.createBookingOnce(ROOM_ID, TEN, ELEVEN, "alice@test"))
                 .isInstanceOf(BookingOverlapException.class);
         verify(bookingRepository, never()).save(any());
+        verifyNoInteractions(eventPublisher);
     }
 
     @Test
@@ -66,7 +86,7 @@ class BookingServiceTests {
 
         assertThatThrownBy(() -> bookingService.createBookingOnce(ROOM_ID, TEN, ELEVEN, "alice@test"))
                 .isInstanceOf(RoomNotFoundException.class);
-        verifyNoInteractions(bookingRepository);
+        verifyNoInteractions(bookingRepository, eventPublisher);
     }
 
     @Test

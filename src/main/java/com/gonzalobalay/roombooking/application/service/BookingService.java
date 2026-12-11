@@ -1,9 +1,7 @@
 package com.gonzalobalay.roombooking.application.service;
 
-import com.gonzalobalay.roombooking.application.port.BookingRepository;
-import com.gonzalobalay.roombooking.application.port.BookingSummary;
-import com.gonzalobalay.roombooking.application.port.PageResult;
-import com.gonzalobalay.roombooking.application.port.RoomRepository;
+import com.gonzalobalay.roombooking.application.event.BookingCreated;
+import com.gonzalobalay.roombooking.application.port.*;
 import com.gonzalobalay.roombooking.domain.Booking;
 import com.gonzalobalay.roombooking.domain.Room;
 import com.gonzalobalay.roombooking.domain.exception.BookingNotFoundException;
@@ -14,6 +12,7 @@ import org.springframework.security.access.prepost.PreAuthorize;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.stereotype.Service;
 
+import java.time.Clock;
 import java.time.Instant;
 import java.util.UUID;
 
@@ -23,10 +22,14 @@ public class BookingService {
 
     private final BookingRepository bookingRepository;
     private final RoomRepository roomRepository;
+    private final EventPublisher eventPublisher;
+    private final Clock clock;
 
-    public BookingService(BookingRepository bookingRepository, RoomRepository roomRepository) {
+    public BookingService(BookingRepository bookingRepository, RoomRepository roomRepository, EventPublisher eventPublisher, Clock clock) {
         this.bookingRepository = bookingRepository;
         this.roomRepository = roomRepository;
+        this.eventPublisher = eventPublisher;
+        this.clock = clock;
     }
 
     @Transactional
@@ -67,7 +70,7 @@ public class BookingService {
         }
         Booking saved = bookingRepository.save(
                 new Booking(UUID.randomUUID(), roomId, startsAt, endsAt, userName));
-
+        eventPublisher.publish(BookingCreated.from(saved, clock.instant()));
         return new BookingSummary(saved.id(), saved.roomId(), room.name(),
                 saved.startsAt(), saved.endsAt(), saved.userName());
     }
