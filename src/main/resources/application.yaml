@@ -9,6 +9,14 @@ spring:
     open-in-view: false
   lifecycle:
     timeout-per-shutdown-phase: 20s
+  kafka:
+    producer:
+      acks: all
+      key-serializer: org.apache.kafka.common.serialization.StringSerializer
+      value-serializer: org.springframework.kafka.support.serializer.JacksonJsonSerializer
+      properties:
+        enable.idempotence: true
+        spring.json.add.type.headers: false
 server:
   port: 8080
   shutdown: graceful

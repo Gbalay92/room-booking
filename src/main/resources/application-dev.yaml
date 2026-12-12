@@ -18,3 +18,9 @@ spring:
       file: compose.dev.yaml
   flyway:
     locations: classpath:db/migration,classpath:db/demo
+  kafka:
+    bootstrap-servers: localhost:9092
+    producer:
+      properties:
+        delivery.timeout.ms: 15000
+        request.timeout.ms: 5000
