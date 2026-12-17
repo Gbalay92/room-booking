@@ -6,7 +6,6 @@
 A REST API for booking meeting rooms, built with Spring Boot 4, Java 21 and PostgreSQL, secured with JWT.
 **A room can never be double-booked**, even under concurrent requests. This is enforced by a database exclusion
 constraint and proven by concurrency tests against a real PostgreSQL.
-Every new booking publishes an event to Kafka through a transactional outbox, so no event is lost.
 It starts with one command, and every push goes through a pipeline that tests, scans and publishes the image.
 
 ## Quick start
@@ -42,7 +41,6 @@ You can also pull the published image instead of building it: `ghcr.io/gbalay92/
 - Java 21 (LTS), Spring Boot 4.1
 - Spring Security 7 (OAuth2 Resource Server, RS256 JWT)
 - Hibernate 7 / Spring Data JPA, PostgreSQL 17, Flyway
-- Spring Kafka, Apache Kafka 4 (KRaft)
 - springdoc-openapi (OpenAPI 3, Swagger UI), Spring Boot Actuator, structured JSON logging (ECS)
 - JUnit 6, Mockito, Testcontainers, ArchUnit, JaCoCo
 - Docker (multi-stage, layered), Docker Compose, GitHub Actions, Trivy, Dependabot
@@ -56,17 +54,14 @@ infrastructure.in.web  ──►  application  ──►  domain
                              (services,         (Room, Booking, User,
                               ports)             domain exceptions)
                                 ▲
-infrastructure.out.persistence ─┘  implements the ports (JPA, outbox)
-infrastructure.out.messaging       relays the outbox to Kafka
+infrastructure.out.persistence ─┘  implements the ports (JPA)
 ```
 
 - **domain**: plain Java records with their invariants. They depend only on the JDK.
-- **application**: use cases (`BookingService`, `RoomService`) and the ports they need (repositories,
-  `EventPublisher`).
+- **application**: use cases (`BookingService`, `RoomService`) and the repository ports they need.
 - **infrastructure**: adapters to the outside world.
   - `in.web`: controllers, DTOs, error handling and the request-id filter.
-  - `out.persistence`: JPA entities and repositories, including the outbox.
-  - `out.messaging`: the relay that publishes the outbox to Kafka.
+  - `out.persistence`: JPA entities and repositories.
   - `config` and `security`: Spring wiring.
 
 The dependency rules are enforced by ArchUnit (`ArchitectureTests`), so a wrong import fails the build.
@@ -89,48 +84,12 @@ prevented in three layers:
 
 Room updates use optimistic locking (`@Version`). Sending a stale `version` returns `409`.
 
-### Publishing events reliably
-
-Creating a booking publishes a `BookingCreated` event to the `booking-events` topic. PostgreSQL and Kafka don't share a
-transaction, so writing to both directly can lose an event or announce a booking that was rolled back. The
-**transactional outbox** avoids both:
-
-```
-POST /api/bookings ──► one transaction: INSERT booking + INSERT outbox_event
-                                                              │
-                      OutboxRelay (every second) ◄────────────┘
-                        SELECT ... FOR UPDATE SKIP LOCKED
-                        publish ──► Kafka ──► wait for the ack ──► set published_at
-```
-
-| Failure | Result |
-|---|---|
-| Kafka is down | Bookings still work. Events wait in the table and are published when Kafka returns |
-| Error before the commit | Neither the booking nor the event is stored |
-| Crash between the ack and the commit | The event is published again |
-
-The last row means delivery is **at-least-once**: consumers must ignore an `eventId` they have already processed.
-
-- **Key = room id**, so the events of a room share a partition and keep their order. The topic has 6 partitions.
-- **No personal data** in the event: it carries the booking, room and time slot, but not the user.
-- **Cleanup.** Published events are deleted after 7 days. Pending events are never deleted.
-
-[ADR 0001](docs/adr/0001-outbox-polling-relay.md) explains the decision, its limits and why it doesn't use Debezium.
-
-To watch the events with the full stack running:
-
-```bash
-docker compose exec kafka /opt/kafka/bin/kafka-console-consumer.sh \
-  --bootstrap-server localhost:9092 --topic booking-events --from-beginning
-```
-
 ## Technical decisions
 
 | Decision | Why |
 |---|---|
 | **No-overlap rule in the database**, not only in code | A check in code alone has a race window between "is it free?" and "insert". The exclusion constraint closes it for every writer, including ones that bypass the service. The concurrency test failed with the code check alone and passed once the constraint was added. |
 | **Native `tstzrange &&` query for availability** | The exclusion constraint already builds a GiST index on `(room_id, tstzrange(...))`. A native range query uses it, while the equivalent JPQL (`startsAt < :end and endsAt > :start`) can't. Measured with `EXPLAIN ANALYZE` on ~100k bookings across 50 rooms: **JPQL 38.5 ms / 36,871 buffers vs native 1.3 ms / 74 buffers (~30× faster)**. `AvailableRoomsQueryTests` checks that both return the same rooms. |
-| **Transactional outbox** instead of publishing from the use case | Publishing directly lost events when Kafka was unavailable, and announced bookings that were later rolled back. Both failures were reproduced before the change. See [ADR 0001](docs/adr/0001-outbox-polling-relay.md). |
 | **RS256 (asymmetric) JWTs** via Spring's Resource Server | Only the issuer holds the private key, and any service can verify tokens with the public key. HMAC would mean sharing one secret with every verifier. Tokens are never parsed by hand. |
 | **Hexagonal architecture**, checked by ArchUnit | Business rules can be tested without Spring or a database, and the rule can't erode silently. |
 | **Testcontainers instead of H2** | H2 has no exclusion constraints or `tstzrange`, so it would pass tests without exercising the core guarantee. |
@@ -145,7 +104,7 @@ docker compose exec kafka /opt/kafka/bin/kafka-console-consumer.sh \
 
 See [Quick start](#quick-start). What `compose.yaml` does:
 
-- **Startup order.** The app starts only once PostgreSQL and Kafka pass their healthchecks. The app's own
+- **Startup order.** The app starts only once PostgreSQL passes its `pg_isready` healthcheck. The app's own
   healthcheck uses the readiness probe, so `--wait` returns once the API can serve traffic.
 - **`prod` profile.** The image defaults to `SPRING_PROFILES_ACTIVE=prod`. Every sensitive value comes from the
   environment, and a missing one stops the startup. Compose also refuses to start without `DB_USERNAME` /
@@ -154,9 +113,8 @@ See [Quick start](#quick-start). What `compose.yaml` does:
   restarts.
 - **Initial admin.** In `prod`, `InitialAdminSeeder` creates the admin from `ADMIN_EMAIL` / `ADMIN_PASSWORD` if it
   doesn't exist yet. It's safe to run on every restart.
-- **Network.** The database and Kafka publish no port. Only the app can reach them, over the Compose network. Database
-  data is kept in the `db-data` volume (`docker compose down -v` removes it). Kafka has no volume, so
-  `docker compose down` removes its events.
+- **Network.** The database publishes no port. Only the app can reach it, over the Compose network. Data is kept in
+  the `db-data` volume (`docker compose down -v` removes it).
 - **Graceful shutdown.** On `docker compose stop`, in-flight requests are allowed to finish (up to 20 s) and new ones
   are refused. `stop_grace_period` is 30 s, so Docker never kills the JVM before Spring is done.
 
@@ -169,7 +127,7 @@ Requirements: **JDK 21 or newer** and **Docker**. The build targets Java 21 (`--
 ```
 
 - The `dev` profile is active by default. The API and Swagger UI are at `http://localhost:8090`.
-- Spring Boot's Docker Compose support starts PostgreSQL and Kafka from `compose.dev.yaml`, and Flyway creates the schema.
+- Spring Boot's Docker Compose support starts PostgreSQL from `compose.dev.yaml`, and Flyway creates the schema.
 - Flyway also loads four demo rooms (`db/demo/R__demo_rooms.sql`, ids `00000000-0000-0000-0000-00000000000{1..4}`).
   This only happens in `dev`.
 - `DevUserSeeder` creates one `ADMIN` and one `USER` account. Their credentials are defined in that class.
@@ -181,7 +139,6 @@ Requirements: **JDK 21 or newer** and **Docker**. The build targets Java 21 (`--
 | Variable | Used by | Purpose |
 |---|---|---|
 | `DB_URL`, `DB_USERNAME`, `DB_PASSWORD` | `prod` | PostgreSQL connection (Compose sets `DB_URL` itself) |
-| `SPRING_KAFKA_BOOTSTRAP_SERVERS` | `prod` | Kafka address (Compose sets it itself) |
 | `JWT_PUBLIC_KEY`, `JWT_PRIVATE_KEY` | `prod` | PEM key locations, e.g. `file:/run/secrets/jwt-private.pem`. The private key must be PKCS#8 |
 | `ADMIN_EMAIL`, `ADMIN_PASSWORD` | `prod` | Initial admin account (optional) |
 | `API_DOCS_ENABLED` | `prod` | Expose `/v3/api-docs` and Swagger UI (default `false`) |
@@ -310,13 +267,12 @@ Every error is an RFC 9457 `application/problem+json` response:
   - `/actuator/health/liveness` reports only whether the process is alive.
   - `/actuator/health/readiness` also checks the database. With the DB stopped, it returns `503 DOWN` while
     liveness stays `200 UP`, and both recover on their own when the DB comes back.
-  - Kafka is left out on purpose: bookings still work without it.
 - **Build info.** `/actuator/info` shows the artifact version, build time and the git commit of the image.
 - **Nothing else is exposed** in `prod`: only `health` and `info`.
 
 ## CI/CD
 
-The main workflow (`.github/workflows/ci.yml`) runs on every pull request and on every push to `main` or a `v*` tag:
+A single workflow (`.github/workflows/ci.yml`) runs on every pull request and on every push to `main` or a `v*` tag:
 
 1. **`test`.** `./mvnw verify` runs unit tests, web and persistence slices, Testcontainers integration and
    concurrency tests, ArchUnit and the JaCoCo check. The coverage report is uploaded as an artifact.
@@ -325,8 +281,7 @@ The main workflow (`.github/workflows/ci.yml`) runs on every pull request and on
    - `sha-<commit>`, always;
    - `latest`, from `main`;
    - `1.2.3` and `1.2`, from version tags.
-
-A second workflow (`coverage-badge.yml`) regenerates the coverage badge after each successful run on `main`.
+3. **`coverage-badge`.** On `main`, this job regenerates the coverage badge.
 
 More details:
 
@@ -341,16 +296,14 @@ More details:
 ./mvnw verify
 ```
 
-This needs a running Docker daemon, because the integration tests start PostgreSQL and Kafka with
-Testcontainers.
+This needs a running Docker daemon, because the integration tests start PostgreSQL with Testcontainers.
 
 | Level | What | Tools |
 |---|---|---|
-| Unit | Domain invariants, service logic, relay behaviour when Kafka fails | JUnit, Mockito |
+| Unit | Domain invariants, service logic | JUnit, Mockito |
 | Web slice | Controllers, validation, security rules, error format | `@WebMvcTest`, MockMvcTester |
-| Persistence slice | Queries, overlap constraint, exception translation, outbox cleanup | `@DataJpaTest` + Testcontainers |
+| Persistence slice | Queries, overlap constraint, exception translation | `@DataJpaTest` + Testcontainers |
 | Integration | Login → book → conflict → forbidden cancel, over HTTP | `@SpringBootTest(RANDOM_PORT)` |
-| Messaging | A pending outbox event reaches a real Kafka broker | `@SpringBootTest` + Testcontainers, Awaitility |
 | Concurrency | Parallel bookings of the same slot → exactly one wins | `@SpringBootTest` + Testcontainers |
 | Architecture | Hexagonal dependency rules | ArchUnit |
 
@@ -365,10 +318,6 @@ of the whole project.
 - **JWTs can't be revoked before they expire.** There is no denylist and no refresh tokens. The short TTL (15 min)
   limits the impact.
 - **No rate limiting on `/auth/token`.**
-- **Only `BookingCreated` is published.** Cancelling a booking doesn't send an event yet.
-- **Event order per room is only guaranteed with one application instance.** With several, two relays could publish
-  events of the same room at the same time.
-- **An event that can't be published blocks the ones behind it.** There is no retry limit or alert yet.
 - **Opening hours and slot duration** (`booking.*` properties) are configured but not yet enforced on bookings.
 - **The request id is not a distributed trace.** It correlates logs within this service only. With more services,
   Micrometer Tracing with W3C `traceparent` propagation would replace it.

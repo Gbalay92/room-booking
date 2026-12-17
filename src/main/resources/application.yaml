@@ -9,16 +9,6 @@ spring:
     open-in-view: false
   lifecycle:
     timeout-per-shutdown-phase: 20s
-  kafka:
-    producer:
-      acks: all
-      key-serializer: org.apache.kafka.common.serialization.StringSerializer
-      value-serializer: org.apache.kafka.common.serialization.StringSerializer
-      properties:
-        enable.idempotence: true
-        max.block.ms: 5000
-        request.timeout.ms: 5000
-        delivery.timeout.ms: 10000
 server:
   port: 8080
   shutdown: graceful
@@ -45,6 +35,3 @@ booking:
   closing-time: "20:00"
   slot-duration: 30m
   max-room-capacity: 50
-outbox:
-  retention: 7d
-  cleanup-cron: "0 0 3 * * *"   # every day at 03:00
