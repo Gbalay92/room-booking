@@ -1,4 +1,4 @@
-package com.gonzalobalay.roombooking.infrastructure.out.messaging;
+package com.gonzalobalay.roombooking.infrastructure.out.persistence;
 
 import com.gonzalobalay.roombooking.TestcontainersConfiguration;
 import com.gonzalobalay.roombooking.infrastructure.out.persistence.JpaOutboxEventRepository;
