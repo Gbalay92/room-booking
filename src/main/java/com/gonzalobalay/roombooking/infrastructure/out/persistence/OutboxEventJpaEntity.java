@@ -60,4 +60,8 @@ public class OutboxEventJpaEntity {
     public void markPublished(Instant when) {
         this.publishedAt = when;
     }
+
+    public Instant getPublishedAt() {
+        return publishedAt;
+    }
 }

@@ -45,3 +45,6 @@ booking:
   closing-time: "20:00"
   slot-duration: 30m
   max-room-capacity: 50
+outbox:
+  retention: 7d
+  cleanup-cron: "0 0 3 * * *"   # every day at 03:00
