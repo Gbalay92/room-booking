@@ -18,3 +18,5 @@ spring:
       file: compose.dev.yaml
   flyway:
     locations: classpath:db/migration,classpath:db/demo
+  kafka:
+    bootstrap-servers: localhost:9092
